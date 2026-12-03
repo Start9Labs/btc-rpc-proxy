@@ -1,7 +1,7 @@
 use bitcoin::hash_types::{BlockHash, Txid};
 use linear_map::set::LinearSet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::client::RpcMethod;
 use crate::util::{Either, HexBytes};
@@ -77,37 +77,22 @@ impl<'de> Deserialize<'de> for GetBlockHeader {
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct GetBlockHeaderResult {
-    pub hash: bitcoin::BlockHash,
-    /// Signed, because Core returns **-1** for a header that is not on the main
-    /// chain. As `u32` this failed to deserialize and surfaced as "can't be
-    /// parsed as json", which is a confusing way to learn a block was reorged
-    /// out. Both callers of this struct go through `getblockheader` with
-    /// verbose set, so both could hit it.
+    /// Negative when the header is not on the active chain.
     pub confirmations: i32,
-    pub height: usize,
-    pub version: i32,
-    pub version_hex: Option<HexBytes>,
-    pub merkleroot: bitcoin::TxMerkleNode,
     pub time: usize,
-    pub mediantime: Option<usize>,
-    pub nonce: u32,
-    pub bits: String,
-    pub difficulty: f64,
-    pub chainwork: HexBytes,
-    pub n_tx: usize,
-    pub previousblockhash: Option<bitcoin::BlockHash>,
-    pub nextblockhash: Option<bitcoin::BlockHash>,
+    /// The node's other header fields, forwarded unchanged. Their names
+    /// differ between a v1 and a v2 header.
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct GetBlockResult {
     #[serde(flatten)]
     pub header: GetBlockHeaderResult,
     pub size: usize,
-    pub strippedsize: Option<usize>,
+    pub strippedsize: usize,
     pub weight: usize,
     pub tx: Vec<bitcoin::Txid>,
 }
@@ -448,6 +433,35 @@ mod tests {
         )
         .expect("a stale header must parse");
         assert_eq!(header.confirmations, -1);
+    }
+
+    #[test]
+    fn verbose_block_keeps_knots_v2_header_fields() {
+        let header_json = serde_json::json!({
+            "confirmations": 7,
+            "time": 1787000000,
+            "header_version": 2,
+            "difficulty_blake2b": 4096.0,
+            "nonce2": "00000000",
+            "txcount": 1
+        });
+        let header: super::GetBlockHeaderResult =
+            serde_json::from_value(header_json.clone()).unwrap();
+        assert_eq!(header.confirmations, 7);
+        assert_eq!(header.time, 1787000000);
+        let result = serde_json::to_value(super::GetBlockResult {
+            header,
+            size: 300,
+            strippedsize: 300,
+            weight: 1200,
+            tx: vec![],
+        })
+        .unwrap();
+        for (key, value) in header_json.as_object().unwrap() {
+            assert_eq!(result.get(key), Some(value));
+        }
+        assert!(result.get("difficulty").is_none());
+        assert_eq!(result["strippedsize"], 300);
     }
 
     /// The single-string `warnings` of Core 27 and earlier, and the `softforks`

@@ -223,6 +223,7 @@ impl AnyBlock {
     /// The coinbase reserved value became a consensus rule only at SegWit
     /// activation, so a signalling-era block commits with no coinbase witness
     /// behind it -- mainnet 434499 onwards. Those salt with 32 zero bytes.
+    /// A block carrying witness data, or any v2 block, must supply the value.
     fn check_witness_commitment(&self) -> bool {
         let coinbase = match self.txdata.first() {
             Some(cb) if cb.is_coin_base() => cb,
@@ -246,8 +247,12 @@ impl AnyBlock {
         };
         const ZERO_RESERVED: [u8; 32] = [0u8; 32];
         let witness_vec: Vec<_> = coinbase.input[0].witness.iter().collect();
+        let carries_witnesses = self
+            .txdata
+            .iter()
+            .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()));
         let reserved: &[u8] = match witness_vec.len() {
-            0 => &ZERO_RESERVED,
+            0 if !self.is_v2() && !carries_witnesses => &ZERO_RESERVED,
             1 if witness_vec[0].len() == 32 => witness_vec[0],
             _ => return false,
         };
@@ -351,6 +356,15 @@ mod tests {
             assert!(b.check_merkle_root(), "height {} merkle", height);
             assert!(b.check_witnesses(), "height {} witnesses", height);
         }
+    }
+
+    #[test]
+    fn a_v2_commitment_requires_the_coinbase_reserved_value() {
+        let (raw, _, _) = block_at("20");
+        let mut b = AnyBlock::parse(&raw).expect("parses");
+        assert!(b.check_witnesses());
+        b.txdata[0].input[0].witness = bitcoin::Witness::default();
+        assert!(!b.check_witnesses());
     }
 
     #[test]

@@ -808,6 +808,13 @@ mod tests {
         );
     }
 
+    /// After activation, witness data requires the coinbase reserved value.
+    #[test]
+    fn witnesses_without_the_reserved_value_are_refused() {
+        let b = committing_block(vec![spending_tx(true)], None);
+        assert!(!AnyBlock::from(b).check_witnesses());
+    }
+
     /// The rule `rust-bitcoin` does not have, which is the whole reason this
     /// check exists: a peer that removes witness data the block commits to
     /// must still be caught. It is caught now by the commitment failing to
