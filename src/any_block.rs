@@ -15,9 +15,8 @@
 //!
 //! The verification here is the same set the proxy already applied through
 //! `rust-bitcoin`, reimplemented over this type rather than weakened: the hash
-//! is what was asked for, the merkle root commits to the transactions, and the
-//! witness commitment is satisfied. The stricter witness rule is carried over
-//! too, and it is the one that is not `rust-bitcoin`'s.
+//! is what was asked for, the merkle root commits to the transactions, no
+//! transaction repeats, and the witness commitment is satisfied.
 
 use anyhow::{ensure, Result};
 use bitcoin::blockdata::block::{Block, BlockHeader};
@@ -197,73 +196,61 @@ impl AnyBlock {
         }
     }
 
-    /// The witness commitment check, plus the rule `rust-bitcoin` lacks.
-    ///
-    /// `Block::check_witness_commitment` returns true for any block carrying no
-    /// witnesses at all, because BIP141 makes the commitment optional in that
-    /// case. A peer that strips witness data produces exactly that shape, so
-    /// the check passes on a block that has been quietly mutilated. A
-    /// commitment in the coinbase is the block's own statement that witness
-    /// data exists, so "commits but carries none" is rejected here.
-    ///
-    /// This is the same rule the proxy already applied to v1 blocks; it is
-    /// reimplemented over this type rather than dropped.
+    /// A merkle root does not tell a block from one with its trailing transactions repeated (CVE-2012-2459).
+    pub fn has_unique_txids(&self) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(self.txdata.len());
+        self.txdata.iter().all(|tx| seen.insert(tx.txid()))
+    }
+
+    /// `Block::check_witness_commitment` returns true for any block with no
+    /// witnesses at all, which is exactly what a stripping peer returns.
     pub fn check_witnesses(&self) -> bool {
         let commits = self.txdata.first().map_or(false, |coinbase| {
             coinbase.output.iter().any(|o| {
                 o.script_pubkey.len() >= 38 && o.script_pubkey.as_bytes()[..6] == COMMITMENT_MAGIC
             })
         });
-        let carries = self
-            .txdata
-            .iter()
-            .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()));
-        if !(carries || !commits) {
-            return false;
+        if !commits {
+            // BIP141 requires a commitment from any block carrying witness data.
+            return !self
+                .txdata
+                .iter()
+                .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()));
         }
         self.check_witness_commitment()
     }
 
-    /// Mirrors `Block::check_witness_commitment`, over a header of either size.
-    ///
-    /// The computation is entirely about the transaction list, so nothing in it
-    /// is v2-specific; it needs reimplementing only because it hangs off
-    /// `Block`, which cannot hold a 164-byte header.
+    /// The coinbase reserved value became a consensus rule only at SegWit
+    /// activation, so a signalling-era block commits with no coinbase witness
+    /// behind it -- mainnet 434499 onwards. Those salt with 32 zero bytes.
     fn check_witness_commitment(&self) -> bool {
-        if self
-            .txdata
-            .iter()
-            .all(|t| t.input.iter().all(|i| i.witness.is_empty()))
-        {
-            return true;
-        }
         let coinbase = match self.txdata.first() {
             Some(cb) if cb.is_coin_base() => cb,
             _ => return false,
         };
-        let pos = coinbase.output.iter().rposition(|o| {
+        let pos = match coinbase.output.iter().rposition(|o| {
             o.script_pubkey.len() >= 38 && o.script_pubkey.as_bytes()[..6] == COMMITMENT_MAGIC
-        });
-        let pos = match pos {
+        }) {
             Some(p) => p,
             None => return false,
         };
-        let commitment = match bitcoin::util::hash::bitcoin_merkle_root(
-            self.txdata.iter().enumerate().map(|(i, t)| {
-                if i == 0 {
-                    bitcoin::Wtxid::all_zeros().as_hash()
-                } else {
-                    t.wtxid().as_hash()
-                }
-            }),
-        ) {
+        let commitment = match bitcoin_merkle_root(self.txdata.iter().enumerate().map(|(i, t)| {
+            if i == 0 {
+                bitcoin::Wtxid::all_zeros().as_hash()
+            } else {
+                t.wtxid().as_hash()
+            }
+        })) {
             Some(root) => root,
             None => return false,
         };
+        const ZERO_RESERVED: [u8; 32] = [0u8; 32];
         let witness_vec: Vec<_> = coinbase.input[0].witness.iter().collect();
-        if witness_vec.len() != 1 || witness_vec[0].len() != 32 {
-            return false;
-        }
+        let reserved: &[u8] = match witness_vec.len() {
+            0 => &ZERO_RESERVED,
+            1 if witness_vec[0].len() == 32 => witness_vec[0],
+            _ => return false,
+        };
         let expected = {
             use bitcoin::consensus::Encodable;
             use bitcoin::hashes::HashEngine;
@@ -271,7 +258,7 @@ impl AnyBlock {
             bitcoin::WitnessMerkleNode::from(commitment)
                 .consensus_encode(&mut engine)
                 .expect("engines do not error");
-            engine.input(witness_vec[0]);
+            engine.input(reserved);
             bitcoin::hash_types::WitnessCommitment::from_engine(engine)
         };
         let found = match bitcoin::hash_types::WitnessCommitment::from_slice(

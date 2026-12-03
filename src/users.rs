@@ -61,18 +61,58 @@ mod password {
     use std::convert::TryFrom;
     use std::ffi::{OsStr, OsString};
     use std::fmt;
+    use std::path::PathBuf;
+    use std::sync::RwLock;
+    use std::time::SystemTime;
 
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
-    #[derive(PartialEq, serde::Deserialize)]
+    #[derive(serde::Deserialize)]
     #[serde(try_from = "String")]
     pub enum Password {
         Cleartext(String),
         Hash(String, Vec<u8>),
+        /// bitcoind writes a fresh cookie every time it starts, so this is
+        /// re-read rather than copied once.
+        CookieFile {
+            path: PathBuf,
+            cached: RwLock<Option<(SystemTime, String)>>,
+        },
     }
 
     impl Password {
+        /// `None` on any read failure, which fails the comparison the same way
+        /// a wrong password does -- the right answer while the node is down.
+        fn cookie_password(
+            path: &PathBuf,
+            cached: &RwLock<Option<(SystemTime, String)>>,
+        ) -> Option<String> {
+            let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            if let (Some(mtime), Ok(guard)) = (mtime, cached.read()) {
+                if let Some((seen, password)) = guard.as_ref() {
+                    if *seen == mtime {
+                        return Some(password.clone());
+                    }
+                }
+            }
+            let contents = std::fs::read_to_string(path).ok()?;
+            let password = contents
+                .trim_end_matches('\n')
+                .split_once(':')?
+                .1
+                .to_owned();
+            // Re-stat after the read: a file replaced mid-read must not be
+            // cached against the mtime of contents that were never read.
+            if let (Ok(mtime), Ok(mut guard)) = (
+                std::fs::metadata(path).and_then(|m| m.modified()),
+                cached.write(),
+            ) {
+                *guard = Some((mtime, password.clone()));
+            }
+            Some(password)
+        }
+
         fn validate_str(string: &str) -> Result<(), InvalidPasswordError> {
             for (pos, byte) in string.bytes().enumerate() {
                 if byte <= 0x1F || byte >= 0x7F {
@@ -139,6 +179,9 @@ mod password {
             // timing safe equality
             #[inline(never)]
             fn xor_contents(a: &[u8], b: &[u8]) -> usize {
+                if b.is_empty() {
+                    return a.len();
+                }
                 a.iter()
                     .enumerate()
                     .map(|(i, byte)| *byte ^ b[i % b.len()])
@@ -154,16 +197,21 @@ mod password {
                     let bits = xor_contents(pw.as_bytes(), other.as_bytes());
                     unsafe { std::ptr::read_volatile(&bits) == 0 }
                 }
-                Self::Hash(salt, hash) => (|| {
-                    let mut mac = Hmac::<Sha256>::new_from_slice(salt.as_bytes())?;
-                    mac.update(other.as_bytes());
-                    if mac.finalize().into_bytes().as_slice() != &hash[..] {
-                        Err(anyhow::anyhow!("password does not match"))
-                    } else {
-                        Ok(())
+                Self::Hash(salt, hash) => Hmac::<Sha256>::new_from_slice(salt.as_bytes())
+                    .is_ok_and(|mut mac| {
+                        mac.update(other.as_bytes());
+                        mac.verify_slice(hash).is_ok()
+                    }),
+                Self::CookieFile { path, cached } => {
+                    match Password::cookie_password(path, cached) {
+                        Some(pw) if !pw.is_empty() => {
+                            let bits = xor_contents(pw.as_bytes(), other.as_bytes());
+                            unsafe { std::ptr::read_volatile(&bits) == 0 }
+                        }
+                        Some(pw) => pw.is_empty() && other.is_empty(),
+                        None => false,
                     }
-                })()
-                .is_ok(),
+                }
             }
         }
     }
@@ -173,7 +221,68 @@ mod password {
         let salt = "eef909bebf93e7cd1d714af9c3daf1f1".to_owned();
         let hash = hex::decode("ff9123dfba51640705a0cd977faa98033f537f5930942b566b44639f8c63057b")
             .unwrap();
-        assert_eq!(Password::Hash(salt, hash), "bar");
+        let pw = Password::Hash(salt, hash);
+        assert_eq!(pw, "bar");
+        assert!(!(pw == "baz"));
+        assert!(!(pw == "bar "));
+        assert!(!(pw == ""));
+    }
+
+    #[test]
+    fn an_empty_password_is_refused_not_a_panic() {
+        assert!(!(Password::Cleartext("secret".to_owned()) == ""));
+        assert!(Password::Cleartext(String::new()) == "");
+    }
+
+    /// The cookie has to be followed, not copied.
+    ///
+    /// bitcoind writes a new one every time it starts, so a copy taken when the
+    /// proxy started is wrong from the node's next restart onwards, and wrong in
+    /// the direction that rejects every caller. Restarting the client does not
+    /// help, because the stale half is on this side.
+    #[test]
+    fn a_cookie_password_follows_the_file() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        let path = std::env::temp_dir().join(format!(
+            "btc-rpc-proxy-cookie-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // mtime is set explicitly rather than left to the clock, so the test
+        // cannot flake when two writes land inside one filesystem timestamp
+        // tick.
+        let write = |contents: &str, when: SystemTime| {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(contents.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(when).unwrap();
+        };
+
+        let t0 = SystemTime::now();
+        write("__cookie__:first\n", t0);
+        let pw = Password::CookieFile {
+            path: path.clone(),
+            cached: RwLock::new(None),
+        };
+        assert!(pw == "first", "reads the password half of the cookie");
+        assert!(!(pw == "second"), "a wrong password does not match");
+        assert!(
+            !(pw == "__cookie__:first"),
+            "the user half is not the password"
+        );
+
+        write("__cookie__:second\n", t0 + Duration::from_secs(5));
+        assert!(pw == "second", "follows the file when the node replaces it");
+        assert!(!(pw == "first"), "the cookie it replaced stops working");
+
+        // While the node is down the cookie is gone, and nothing should match.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!(pw == "second"), "a missing cookie matches no password");
     }
 
     #[derive(Debug, thiserror::Error)]
@@ -259,6 +368,7 @@ impl User {
                             let hash =
                                 serde_json::from_value(params[0].clone()).map_err(Error::from)?;
                             let fetch_header_req = RpcRequest {
+                                jsonrpc: None,
                                 id: None,
                                 method: GetBlockHeader,
                                 params: GetBlockHeaderParams(hash, Some(true)),
@@ -401,11 +511,13 @@ impl User {
         // included, so Core renders them rather than this reproducing them. The
         // six that remain come from the header, which Core keeps when pruned.
         let decode_req = RpcRequest {
+            jsonrpc: None,
             id: None,
             method: DecodeRawTransaction,
             params: (hex.clone(),),
         };
         let header_req = RpcRequest {
+            jsonrpc: None,
             id: None,
             method: GetBlockHeader,
             params: GetBlockHeaderParams(blockhash, Some(true)),
