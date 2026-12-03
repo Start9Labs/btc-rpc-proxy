@@ -15,7 +15,6 @@ use bitcoin::{
         message_blockdata::Inventory,
         message_network::VersionMessage,
     },
-    Block,
 };
 use futures::FutureExt;
 use hyper::body::Bytes;
@@ -546,7 +545,6 @@ mod tests {
         transaction::{OutPoint, Transaction, TxIn, TxOut},
     };
     use bitcoin::consensus::Decodable;
-    use bitcoin::hashes::Hash as _;
     use bitcoin::hashes::Hash;
     use bitcoin::network::message::NetworkMessage;
 
