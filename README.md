@@ -32,7 +32,7 @@ Two options tune what a fetch costs:
 * `max_peer_concurrency` caps how many peers are asked for the same block at once. The first valid answer wins, so leaving it unset asks _every_ eligible peer and pulls the block several times over.
 * `max_peer_age` is how many seconds a peer list is reused before `getpeerinfo` is called for a fresh one (300 by default).
 
-Only peers advertising `NETWORK` and `WITNESS` are asked, since a fetched block is served with its witness data and checked against the witness commitment in its own coinbase.
+Only peers advertising `NETWORK` and `WITNESS` are asked, since a fetched block is served with its witness data and checked against the witness commitment in its own coinbase. On regtest, verifying a pruned BLAKE2b block also requires upstream RPC access to `getdeploymentinfo`: regtest can change the relative activation heights of BLAKE2b and SegWit.
 
 The same fetch answers `getrawtransaction` when a blockhash is given, which is what an Electrum server needs to serve a verbose transaction lookup against a pruned node.
 

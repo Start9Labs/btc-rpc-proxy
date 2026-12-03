@@ -1,31 +1,37 @@
+use std::convert::TryInto;
 use std::io::{Read, Write};
 use std::iter::FromIterator;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Error;
+use anyhow::{ensure, Error};
 use async_channel as mpmc;
 use bitcoin::{
-    consensus::{Decodable, Encodable},
+    consensus::{encode::CheckedData, Decodable, Encodable},
     hash_types::BlockHash,
     network::{
         constants::ServiceFlags,
-        message::{NetworkMessage, RawNetworkMessage},
+        message::{CommandString, NetworkMessage, RawNetworkMessage},
         message_blockdata::Inventory,
         message_network::VersionMessage,
     },
-    Block,
 };
 use futures::FutureExt;
 use hyper::body::Bytes;
 use socks::Socks5Stream;
 
+use crate::any_block::{AnyBlock, AnyHeader, SegwitStatus};
 use crate::client::{
     ClientError, RpcClient, RpcError, RpcRequest, MISC_ERROR_CODE, PRUNE_ERROR_MESSAGE,
 };
-use crate::rpc_methods::{GetBlock, GetBlockParams, GetPeerInfo, PeerAddressError};
+use crate::rpc_methods::{
+    GetBlock, GetBlockParams, GetDeploymentInfo, GetPeerInfo, PeerAddressError,
+};
 use crate::state::{State, TorState};
+
+// Knots withholds post-fork blocks from requesters missing this bit.
+const NODE_BLAKE2B: u64 = 1 << 28;
 
 fn ver_ack(magic: u32) -> RawNetworkMessage {
     RawNetworkMessage {
@@ -39,7 +45,7 @@ fn version_message(magic: u32) -> RawNetworkMessage {
     RawNetworkMessage {
         magic,
         payload: NetworkMessage::Version(VersionMessage::new(
-            ServiceFlags::NONE,
+            ServiceFlags::from(NODE_BLAKE2B),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
@@ -53,84 +59,35 @@ fn version_message(magic: u32) -> RawNetworkMessage {
     }
 }
 
-/// A merkle root does not tell a block from one with its trailing transactions repeated (CVE-2012-2459).
-fn has_unique_txids(block: &Block) -> bool {
-    let mut seen = std::collections::HashSet::with_capacity(block.txdata.len());
-    block.txdata.iter().all(|tx| seen.insert(tx.txid()))
+const MAX_FRAME_PAYLOAD: u32 = 4_000_000;
+
+enum Frame {
+    Block(Vec<u8>),
+    Other(RawNetworkMessage),
 }
 
-const COMMITMENT_MAGIC: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
-
-/// `Block::check_witness_commitment` returns true for any block with no
-/// witnesses at all, which is exactly what a stripping peer returns.
-fn check_witnesses(block: &Block) -> bool {
-    let commits = block.txdata.first().map_or(false, |coinbase| {
-        coinbase.output.iter().any(|o| {
-            o.script_pubkey.len() >= 38 && o.script_pubkey.as_bytes()[..6] == COMMITMENT_MAGIC
-        })
-    });
-    if !commits {
-        // BIP141 requires a commitment from any block carrying witness data.
-        return !block
-            .txdata
-            .iter()
-            .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()));
+/// Leaves block payloads undecoded; rust-bitcoin assumes an 80-byte header.
+fn read_frame(conn: &mut impl Read, expected_magic: u32) -> Result<Frame, Error> {
+    let mut head = [0u8; 24];
+    conn.read_exact(&mut head)?;
+    let magic = u32::from_le_bytes(head[..4].try_into().unwrap());
+    ensure!(magic == expected_magic, "wrong network magic: {magic:08x}");
+    let len = u32::from_le_bytes(head[16..20].try_into().unwrap());
+    ensure!(
+        len <= MAX_FRAME_PAYLOAD,
+        "peer frame exceeds the payload limit"
+    );
+    let payload = conn.take(u64::from(len));
+    let command = CommandString::consensus_decode(&mut &head[4..16])?;
+    if command.as_ref() == "block" {
+        let CheckedData(bytes) =
+            CheckedData::consensus_decode_from_finite_reader(&mut (&head[16..]).chain(payload))?;
+        Ok(Frame::Block(bytes))
+    } else {
+        Ok(Frame::Other(RawNetworkMessage::consensus_decode(
+            &mut (&head[..]).chain(payload),
+        )?))
     }
-    check_witness_commitment(block)
-}
-
-/// The coinbase reserved value became a consensus rule only at SegWit
-/// activation, so a signalling-era block commits with no coinbase witness
-/// behind it -- mainnet 434499 onwards. Those salt with 32 zero bytes.
-fn check_witness_commitment(block: &Block) -> bool {
-    use bitcoin::hashes::Hash as _;
-
-    let coinbase = match block.txdata.first() {
-        Some(cb) if cb.is_coin_base() => cb,
-        _ => return false,
-    };
-    let pos = match coinbase.output.iter().rposition(|o| {
-        o.script_pubkey.len() >= 38 && o.script_pubkey.as_bytes()[..6] == COMMITMENT_MAGIC
-    }) {
-        Some(p) => p,
-        None => return false,
-    };
-    let commitment = match bitcoin::util::hash::bitcoin_merkle_root(
-        block.txdata.iter().enumerate().map(|(i, t)| {
-            if i == 0 {
-                bitcoin::Wtxid::all_zeros().as_hash()
-            } else {
-                t.wtxid().as_hash()
-            }
-        }),
-    ) {
-        Some(root) => root,
-        None => return false,
-    };
-    const ZERO_RESERVED: [u8; 32] = [0u8; 32];
-    let witness_vec: Vec<_> = coinbase.input[0].witness.iter().collect();
-    let reserved: &[u8] = match witness_vec.len() {
-        0 => &ZERO_RESERVED,
-        1 if witness_vec[0].len() == 32 => witness_vec[0],
-        _ => return false,
-    };
-    let expected = {
-        use bitcoin::consensus::Encodable;
-        use bitcoin::hashes::HashEngine;
-        let mut engine = bitcoin::hash_types::WitnessCommitment::engine();
-        bitcoin::WitnessMerkleNode::from(commitment)
-            .consensus_encode(&mut engine)
-            .expect("engines do not error");
-        engine.input(reserved);
-        bitcoin::hash_types::WitnessCommitment::from_engine(engine)
-    };
-    let found = match bitcoin::hash_types::WitnessCommitment::from_slice(
-        &coinbase.output[pos].script_pubkey.as_bytes()[6..38],
-    ) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    found == expected
 }
 
 #[derive(Debug)]
@@ -376,12 +333,13 @@ async fn fetch_block_from_self(state: &State, hash: BlockHash) -> Result<Option<
     }
 }
 
-async fn fetch_block_from_peer<'a>(
+async fn fetch_block_from_peer(
     state: Arc<State>,
     hash: BlockHash,
     mut conn: RecyclableConnection,
-) -> Result<(Block, RecyclableConnection), Error> {
-    let magic = state.network_params().await?.magic;
+) -> Result<(AnyBlock, RecyclableConnection), Error> {
+    let network = state.network_params().await?;
+    let magic = network.magic;
     tokio::time::timeout(state.peer_timeout, async move {
         conn = tokio::task::spawn_blocking(move || {
             RawNetworkMessage {
@@ -396,32 +354,52 @@ async fn fetch_block_from_peer<'a>(
         .await??;
 
         loop {
-            let (msg, conn_) = tokio::task::spawn_blocking(move || {
-                RawNetworkMessage::consensus_decode(&mut *conn)
-                    .map_err(Error::from)
-                    .map(|msg| (msg, conn))
+            let (frame, conn_) = tokio::task::spawn_blocking(move || {
+                read_frame(&mut *conn, magic).map(|f| (f, conn))
             })
             .await??;
             conn = conn_;
-            match msg.payload {
-                NetworkMessage::Block(b) => {
+            let msg = match frame {
+                Frame::Block(payload) => {
+                    let b = AnyBlock::parse(&payload, hash)?;
                     let returned_hash = b.block_hash();
-                    return if returned_hash != hash {
-                        Err(anyhow::anyhow!(
-                            "Expected block hash {:?}, got {:?}",
-                            hash,
-                            returned_hash
-                        ))
-                    } else if !b.check_merkle_root() {
-                        Err(anyhow::anyhow!("Merkle check failed for {:?}", hash))
-                    } else if !has_unique_txids(&b) {
-                        Err(anyhow::anyhow!("Duplicate transactions in {:?}", hash))
-                    } else if !check_witnesses(&b) {
-                        Err(anyhow::anyhow!("Witness check failed for {:?}", hash))
-                    } else {
-                        Ok((b, conn))
+                    ensure!(
+                        returned_hash == hash,
+                        "Expected {hash:?}, got {returned_hash:?}"
+                    );
+                    ensure!(b.check_merkle_root(), "Merkle check failed for {hash:?}");
+                    ensure!(b.has_unique_txids(), "Duplicate transactions in {hash:?}");
+                    let segwit = match &b.header {
+                        AnyHeader::V1(_) => SegwitStatus::LegacyUnknown,
+                        AnyHeader::V2(header) if network.custom_deployments => {
+                            let info = state
+                                .rpc_client
+                                .call(&RpcRequest {
+                                    jsonrpc: None,
+                                    id: None,
+                                    method: GetDeploymentInfo,
+                                    params: (header.prev_blockhash,),
+                                })
+                                .await?
+                                .into_result()?;
+                            if info.segwit_active_for_child() {
+                                SegwitStatus::Active
+                            } else {
+                                SegwitStatus::Inactive
+                            }
+                        }
+                        // On public Knots chains, SegWit predates BLAKE2b.
+                        AnyHeader::V2(_) => SegwitStatus::Active,
                     };
+                    ensure!(
+                        b.check_witnesses(segwit),
+                        "Witness check failed for {hash:?}"
+                    );
+                    return Ok((b, conn));
                 }
+                Frame::Other(m) => m,
+            };
+            match msg.payload {
                 NetworkMessage::Ping(p) => {
                     conn = tokio::task::spawn_blocking(move || {
                         RawNetworkMessage {
@@ -445,7 +423,7 @@ async fn fetch_block_from_peers(
     state: Arc<State>,
     peers: Vec<PeerHandle>,
     hash: BlockHash,
-) -> Option<Block> {
+) -> Option<AnyBlock> {
     use futures::stream::StreamExt;
 
     let (send, mut recv) = futures::channel::mpsc::channel(1);
@@ -519,34 +497,36 @@ pub async fn fetch_block_raw(
             return Ok(None);
         }
     };
-    let mut serialized = Vec::new();
-    block
-        .consensus_encode(&mut serialized)
-        .map_err(Error::from)?;
-    let serialized = Bytes::from(serialized);
+    // The bytes the peer sent, which are the bytes that were verified. Serving
+    // a re-serialization would risk handing back something subtly different
+    // from what the hash, merkle and witness checks actually ran against.
+    let serialized = Bytes::from(block.raw().to_vec());
     state.block_cache.insert(hash, serialized.clone());
     Ok(Some(serialized))
 }
 
-pub async fn fetch_block(state: Arc<State>, hash: BlockHash) -> Result<Option<Block>, RpcError> {
+pub async fn fetch_block(state: Arc<State>, hash: BlockHash) -> Result<Option<AnyBlock>, RpcError> {
     Ok(match fetch_block_raw(state, hash).await? {
-        Some(block) => Some(
-            Block::consensus_decode(&mut std::io::Cursor::new(block.as_ref()))
-                .map_err(Error::from)?,
-        ),
+        // `AnyBlock` rather than `bitcoin::Block`, so the callers that read a
+        // block's transactions work on a header-v2 chain too. This is the path
+        // `getblock` verbosity 1 and `getrawtransaction` take.
+        Some(block) => Some(AnyBlock::parse(&block, hash).map_err(Error::from)?),
         None => None,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{check_witnesses, has_unique_txids};
+    use super::{read_frame, version_message, CheckedData, CommandString, Frame};
+    use crate::any_block::{tests::block_at, AnyBlock, SegwitStatus};
     use bitcoin::blockdata::{
         block::{Block, BlockHeader},
         script::Script,
         transaction::{OutPoint, Transaction, TxIn, TxOut},
     };
+    use bitcoin::consensus::{serialize, Decodable};
     use bitcoin::hashes::Hash;
+    use bitcoin::network::message::NetworkMessage;
 
     fn block(commitment: bool, witness: bool) -> Block {
         let mut commitment_spk = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
@@ -585,6 +565,102 @@ mod tests {
         }
     }
 
+    #[test]
+    fn version_announces_blake2b_support_without_block_serving() {
+        let NetworkMessage::Version(version) = version_message(0xDAB5BFFA).payload else {
+            panic!("expected version message");
+        };
+        assert_eq!(version.services.to_u64(), 1 << 28);
+    }
+
+    fn frame(magic: u32, command: &'static str, payload: &[u8]) -> Vec<u8> {
+        serialize(&(
+            magic,
+            CommandString::try_from_static(command).unwrap(),
+            CheckedData(payload.to_vec()),
+        ))
+    }
+
+    #[test]
+    fn a_v2_block_message_survives_framing() {
+        let (raw, hash, count) = block_at("131");
+        let wire = frame(0xDAB5BFFA, "block", &raw);
+
+        // What the old path did, and it is worse than failing. rust-bitcoin
+        // decodes this frame happily and returns a block with no transactions
+        // and a hash that is not the block's, because it reads the transaction
+        // count from a hardcoded offset 80, which in a 164-byte header lands in
+        // the middle of `m_extranonce`. The proxy then compared that hash
+        // against the one it asked for and reported a mismatch, so the fetch
+        // failed for a reason that pointed nowhere near the cause.
+        match bitcoin::network::message::RawNetworkMessage::consensus_decode(
+            &mut std::io::Cursor::new(wire.clone()),
+        ) {
+            Err(_) => { /* also acceptable: it failed loudly */ }
+            Ok(m) => match m.payload {
+                NetworkMessage::Block(b) => {
+                    assert_ne!(b.block_hash(), hash, "hash");
+                    assert_ne!(b.txdata.len(), count, "transaction count");
+                }
+                _ => panic!("expected a block message"),
+            },
+        }
+
+        match read_frame(&mut std::io::Cursor::new(wire), 0xDAB5BFFA).expect("frames") {
+            Frame::Block(payload) => {
+                assert_eq!(payload, raw, "payload preserved byte for byte");
+                let b = AnyBlock::parse(&payload, hash).expect("parses");
+                assert_eq!(b.block_hash(), hash);
+                assert_eq!(b.txdata.len(), count);
+                assert!(b.check_merkle_root() && b.check_witnesses(SegwitStatus::Active));
+            }
+            _ => panic!("expected a block frame"),
+        }
+    }
+
+    #[test]
+    fn p2p_decoding_leaves_the_next_frame_intact() {
+        let magic = 0xDAB5BFFA;
+        let mut wire = frame(magic, "ping", &serialize(&42u64));
+        let (raw, _, _) = block_at("20");
+        wire.extend(frame(magic, "block", &raw));
+        let mut reader = wire.as_slice();
+        let Frame::Other(msg) = read_frame(&mut reader, magic).unwrap() else {
+            panic!("expected a decoded ping");
+        };
+        assert!(matches!(msg.payload, NetworkMessage::Ping(42)));
+        let Frame::Block(payload) = read_frame(&mut reader, magic).unwrap() else {
+            panic!("expected a raw block frame");
+        };
+        assert_eq!(payload, raw);
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn a_frame_from_the_wrong_network_is_refused() {
+        let wire = frame(0xD9B4BEF9, "verack", &[]);
+        assert!(read_frame(&mut std::io::Cursor::new(wire), 0xDAB5BFFA).is_err());
+    }
+
+    #[test]
+    fn a_corrupted_payload_is_caught_by_the_checksum() {
+        let (raw, _, _) = block_at("131");
+        let mut wire = frame(0xDAB5BFFA, "block", &raw);
+        let last = wire.len() - 1;
+        wire[last] ^= 0x01;
+        assert!(
+            read_frame(&mut std::io::Cursor::new(wire), 0xDAB5BFFA).is_err(),
+            "block payloads must still pass the frame checksum"
+        );
+    }
+
+    #[test]
+    fn an_absurd_length_is_refused_before_allocating() {
+        let mut wire = frame(0xDAB5BFFA, "block", &[]);
+        wire[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_frame(&mut std::io::Cursor::new(wire), 0xDAB5BFFA).is_err());
+    }
+
     /// A commitment nobody could have produced is still refused. The block
     /// says witness data exists and hands over a value that does not describe
     /// the transactions it carries.
@@ -592,19 +668,19 @@ mod tests {
     fn a_commitment_that_does_not_describe_the_block_is_refused() {
         // `block` writes a fixed 0x11.. commitment, which no real merkle root
         // reproduces.
-        assert!(!check_witnesses(&block(true, false)));
+        assert!(!AnyBlock::from(block(true, false)).check_witnesses(SegwitStatus::LegacyUnknown));
     }
 
     #[test]
     fn a_block_with_no_commitment_needs_no_witnesses() {
-        assert!(check_witnesses(&block(false, false)));
+        assert!(AnyBlock::from(block(false, false)).check_witnesses(SegwitStatus::LegacyUnknown));
     }
 
     /// Witness data with nothing committing to it is not something BIP141
     /// allows, and it is not something a peer should be able to add.
     #[test]
     fn witnesses_with_no_commitment_are_refused() {
-        assert!(!check_witnesses(&block(false, true)));
+        assert!(!AnyBlock::from(block(false, true)).check_witnesses(SegwitStatus::LegacyUnknown));
     }
 
     /// A non-coinbase transaction, optionally carrying a witness.
@@ -704,9 +780,16 @@ mod tests {
     fn a_signalling_era_block_that_commits_but_carries_nothing_is_accepted() {
         let b = committing_block(vec![spending_tx(false)], None);
         assert!(
-            check_witnesses(&b),
+            AnyBlock::from(b).check_witnesses(SegwitStatus::LegacyUnknown),
             "a block mined during SegWit signalling must be fetchable"
         );
+    }
+
+    /// After activation, witness data requires the coinbase reserved value.
+    #[test]
+    fn witnesses_without_the_reserved_value_are_refused() {
+        let b = committing_block(vec![spending_tx(true)], None);
+        assert!(!AnyBlock::from(b).check_witnesses(SegwitStatus::LegacyUnknown));
     }
 
     /// The rule `rust-bitcoin` does not have, which is the whole reason this
@@ -720,7 +803,10 @@ mod tests {
     #[test]
     fn a_peer_that_strips_committed_witnesses_is_still_caught() {
         let honest = committing_block(vec![spending_tx(true)], Some([0u8; 32]));
-        assert!(check_witnesses(&honest), "the honest block verifies");
+        assert!(
+            AnyBlock::from(honest.clone()).check_witnesses(SegwitStatus::LegacyUnknown),
+            "the honest block verifies"
+        );
 
         // What a peer serving the witness-stripped serialization returns: no
         // witnesses at all, the coinbase reserved value included.
@@ -733,7 +819,7 @@ mod tests {
         // rust-bitcoin is satisfied by this block. That is the problem.
         assert!(stripped.check_witness_commitment());
         assert!(
-            !check_witnesses(&stripped),
+            !AnyBlock::from(stripped).check_witnesses(SegwitStatus::LegacyUnknown),
             "a stripped block must not pass"
         );
     }
@@ -746,13 +832,15 @@ mod tests {
         second.output[0].value = 2;
         let mut honest = committing_block(vec![spending_tx(true), second], Some([0u8; 32]));
         honest.header.merkle_root = honest.compute_merkle_root().expect("a root");
-        assert!(honest.check_merkle_root() && check_witnesses(&honest));
-        assert!(has_unique_txids(&honest));
+        assert!(honest.check_merkle_root());
+        assert!(AnyBlock::from(honest.clone()).check_witnesses(SegwitStatus::LegacyUnknown));
+        assert!(AnyBlock::from(honest.clone()).has_unique_txids());
 
         let mut mutated = honest.clone();
         mutated.txdata.push(mutated.txdata.last().unwrap().clone());
         assert_eq!(mutated.block_hash(), honest.block_hash());
-        assert!(mutated.check_merkle_root() && check_witnesses(&mutated));
-        assert!(!has_unique_txids(&mutated));
+        assert!(mutated.check_merkle_root());
+        assert!(AnyBlock::from(mutated.clone()).check_witnesses(SegwitStatus::LegacyUnknown));
+        assert!(!AnyBlock::from(mutated).has_unique_txids());
     }
 }
