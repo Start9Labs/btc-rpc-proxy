@@ -25,7 +25,9 @@ use crate::any_block::{AnyBlock, AnyHeader, SegwitStatus};
 use crate::client::{
     ClientError, RpcClient, RpcError, RpcRequest, MISC_ERROR_CODE, PRUNE_ERROR_MESSAGE,
 };
-use crate::rpc_methods::{GetBlock, GetBlockParams, GetDeploymentInfo, GetPeerInfo, PeerAddressError};
+use crate::rpc_methods::{
+    GetBlock, GetBlockParams, GetDeploymentInfo, GetPeerInfo, PeerAddressError,
+};
 use crate::state::{State, TorState};
 
 // Knots withholds post-fork blocks from requesters missing this bit.
@@ -78,9 +80,8 @@ fn read_frame(conn: &mut impl Read, expected_magic: u32) -> Result<Frame, Error>
     let payload = conn.take(u64::from(len));
     let command = CommandString::consensus_decode(&mut &head[4..16])?;
     if command.as_ref() == "block" {
-        let CheckedData(bytes) = CheckedData::consensus_decode_from_finite_reader(
-            &mut (&head[16..]).chain(payload),
-        )?;
+        let CheckedData(bytes) =
+            CheckedData::consensus_decode_from_finite_reader(&mut (&head[16..]).chain(payload))?;
         Ok(Frame::Block(bytes))
     } else {
         Ok(Frame::Other(RawNetworkMessage::consensus_decode(
@@ -390,7 +391,10 @@ async fn fetch_block_from_peer(
                         // On public Knots chains, SegWit predates BLAKE2b.
                         AnyHeader::V2(_) => SegwitStatus::Active,
                     };
-                    ensure!(b.check_witnesses(segwit), "Witness check failed for {hash:?}");
+                    ensure!(
+                        b.check_witnesses(segwit),
+                        "Witness check failed for {hash:?}"
+                    );
                     return Ok((b, conn));
                 }
                 Frame::Other(m) => m,

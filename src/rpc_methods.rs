@@ -478,8 +478,14 @@ mod tests {
     #[test]
     fn reads_the_childs_segwit_status() {
         for (json, active) in [
-            (r#"{"deployments":{"segwit":{"active":true,"height":21}}}"#, true),
-            (r#"{"deployments":{"segwit":{"active":false,"height":21}}}"#, false),
+            (
+                r#"{"deployments":{"segwit":{"active":true,"height":21}}}"#,
+                true,
+            ),
+            (
+                r#"{"deployments":{"segwit":{"active":false,"height":21}}}"#,
+                false,
+            ),
             (r#"{"deployments":{}}"#, false),
         ] {
             let info: super::DeploymentInfo = serde_json::from_str(json).unwrap();

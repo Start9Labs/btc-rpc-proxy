@@ -183,7 +183,10 @@ impl AnyBlock {
             return false;
         }
         let commitment = coinbase.output.iter().rev().find_map(|output| {
-            let digest = output.script_pubkey.as_bytes().strip_prefix(&COMMITMENT_MAGIC)?;
+            let digest = output
+                .script_pubkey
+                .as_bytes()
+                .strip_prefix(&COMMITMENT_MAGIC)?;
             WitnessCommitment::from_slice(digest.get(..32)?).ok()
         });
         let Some(commitment) = commitment else {
@@ -200,9 +203,8 @@ impl AnyBlock {
         };
         let hashes = std::iter::once(Wtxid::all_zeros().as_hash())
             .chain(rest.iter().map(|tx| tx.wtxid().as_hash()));
-        let root = WitnessMerkleNode::from(
-            bitcoin_merkle_root(hashes).expect("coinbase yields a root"),
-        );
+        let root =
+            WitnessMerkleNode::from(bitcoin_merkle_root(hashes).expect("coinbase yields a root"));
         commitment == Block::compute_witness_commitment(&root, reserved)
     }
 }
