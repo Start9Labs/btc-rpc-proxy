@@ -11,9 +11,7 @@
 //! Either way the proxy could not verify what a peer sent it, which is why
 //! pruning and BLAKE2b did not compose until this existed.
 //!
-//! The format is self-describing: bit 31 of the version field, the first four
-//! bytes on the wire, marks v2. So a stream mixing both is parseable without
-//! anyone agreeing an activation height, and this module needs no notion of one.
+//! Knots reserves bit 31 of the version field for v2 headers.
 //!
 //! Ported from the implementation in this project's electrs fork, which carries
 //! the same algorithm against `rust-bitcoin` 0.32. The proxy is on 0.29, whose
@@ -37,10 +35,7 @@ pub const HEADER_V2_SIZE: usize = 164;
 /// Bit 2 of `m_flags`: the miner rolls `nTime` via `m_time_offset`.
 const FLAG_USE_TIME_OFFSET: u8 = 0x04;
 
-/// Size of the header beginning at `bytes`, from its version field alone.
-///
-/// This is the whole reason a mixed stream can be walked: four bytes in, the
-/// length is known.
+/// Header length signalled by the Knots version bit.
 pub fn header_size(bytes: &[u8]) -> Result<usize> {
     ensure!(bytes.len() >= 4, "need 4 bytes to read the version field");
     let version = u32::from_le_bytes(bytes[0..4].try_into().unwrap());

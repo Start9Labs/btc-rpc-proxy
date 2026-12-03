@@ -233,6 +233,46 @@ impl Serialize for DecodeRawTransaction {
 }
 
 #[derive(Debug)]
+pub(crate) struct GetDeploymentInfo;
+
+impl RpcMethod for GetDeploymentInfo {
+    type Params = (BlockHash,);
+    type Response = DeploymentInfo;
+
+    fn as_str(&self) -> &'static str {
+        "getdeploymentinfo"
+    }
+}
+
+impl Serialize for GetDeploymentInfo {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_str().serialize(serializer)
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct DeploymentInfo {
+    deployments: Deployments,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Deployments {
+    segwit: Option<Deployment>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Deployment {
+    active: bool,
+}
+
+impl DeploymentInfo {
+    /// Buried deployment status applies to the child of the queried block.
+    pub(crate) fn segwit_active_for_child(&self) -> bool {
+        self.deployments.segwit.as_ref().is_some_and(|s| s.active)
+    }
+}
+
+#[derive(Debug)]
 pub struct GetBlockchainInfo;
 
 /// Only the fields the proxy reads, for the same reason as `PeerInfo`: naming a
@@ -433,6 +473,18 @@ mod tests {
         )
         .expect("a stale header must parse");
         assert_eq!(header.confirmations, -1);
+    }
+
+    #[test]
+    fn reads_the_childs_segwit_status() {
+        for (json, active) in [
+            (r#"{"deployments":{"segwit":{"active":true,"height":21}}}"#, true),
+            (r#"{"deployments":{"segwit":{"active":false,"height":21}}}"#, false),
+            (r#"{"deployments":{}}"#, false),
+        ] {
+            let info: super::DeploymentInfo = serde_json::from_str(json).unwrap();
+            assert_eq!(info.segwit_active_for_child(), active);
+        }
     }
 
     #[test]

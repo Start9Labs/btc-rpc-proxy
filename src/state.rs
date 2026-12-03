@@ -20,7 +20,7 @@ pub struct TorState {
     pub only: bool,
 }
 
-/// What the p2p handshake needs to know about the chain bitcoind is on.
+/// Peer connection and block validation parameters for the node's chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkParams {
     /// The four bytes every p2p message starts with, read as a little-endian
@@ -30,6 +30,7 @@ pub struct NetworkParams {
     pub magic: u32,
     /// Port to assume when `getpeerinfo` reports a peer address without one.
     pub default_peer_port: u16,
+    pub(crate) custom_deployments: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -45,32 +46,25 @@ impl NetworkParams {
     /// which is what `getblockchaininfo` reports and what `-chain=` accepts.
     /// The magic and port for each are `kernel/chainparams.cpp`.
     pub fn from_blockchain_info(info: &BlockchainInfo) -> Result<Self, NetworkError> {
-        Ok(match &*info.chain {
-            "main" => NetworkParams {
-                magic: 0xD9B4BEF9,
-                default_peer_port: 8333,
-            },
-            "test" => NetworkParams {
-                magic: 0x0709110B,
-                default_peer_port: 18333,
-            },
-            "testnet4" => NetworkParams {
-                magic: 0x283F161C,
-                default_peer_port: 48333,
-            },
-            "signet" => NetworkParams {
-                magic: signet_magic(
+        let (magic, default_peer_port) = match info.chain.as_str() {
+            "main" => (0xD9B4BEF9, 8333),
+            "test" => (0x0709110B, 18333),
+            "testnet4" => (0x283F161C, 48333),
+            "signet" => (
+                signet_magic(
                     info.signet_challenge
                         .as_ref()
                         .ok_or(NetworkError::MissingSignetChallenge)?,
                 ),
-                default_peer_port: 38333,
-            },
-            "regtest" => NetworkParams {
-                magic: 0xDAB5BFFA,
-                default_peer_port: 18444,
-            },
+                38333,
+            ),
+            "regtest" => (0xDAB5BFFA, 18444),
             other => return Err(NetworkError::UnknownChain(other.to_owned())),
+        };
+        Ok(Self {
+            magic,
+            default_peer_port,
+            custom_deployments: info.chain == "regtest",
         })
     }
 }
