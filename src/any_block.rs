@@ -1,34 +1,23 @@
-//! A block whose header may be 80 bytes or 164.
-//!
-//! `rust-bitcoin`'s `Block` reads its transaction count from a hardcoded offset
-//! 80, so it cannot parse a header-v2 block: it either refuses outright or
-//! yields a zero-transaction block whose SHA256d hash is not the block's hash.
-//! That is what stopped the proxy serving a pruned block on a BLAKE2b chain,
-//! and it is not fixable from outside `rust-bitcoin` because `Block` is a fixed
-//! two-field struct over a fixed six-field header.
-//!
-//! So this parses the block itself. Only the header differs between the two
-//! formats: a v2 header's first 80 bytes are byte-for-byte a v1 header, the
-//! transaction encoding is untouched by the fork, and the merkle root sits at
-//! offset 36 either way. What changes is the header's length and the block's
-//! identity, which is a staged BLAKE2b rather than SHA256d.
-//!
-//! The verification here is the same set the proxy already applied through
-//! `rust-bitcoin`, reimplemented over this type rather than weakened: the hash
-//! is what was asked for, the merkle root commits to the transactions, no
-//! transaction repeats, and the witness commitment is satisfied.
+//! SHA256d and BLAKE2b blocks share the transaction encoding, not the header.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use bitcoin::blockdata::block::{Block, BlockHeader};
-use bitcoin::consensus::{deserialize, Decodable};
+use bitcoin::consensus::deserialize;
 use bitcoin::hashes::Hash;
 use bitcoin::util::hash::bitcoin_merkle_root;
-use bitcoin::{BlockHash, Transaction, TxMerkleNode};
+use bitcoin::{BlockHash, Transaction, TxMerkleNode, WitnessCommitment, WitnessMerkleNode, Wtxid};
 
 use crate::header_v2::{header_size, HeaderV2, HEADER_V1_SIZE, HEADER_V2_SIZE};
 
 /// The commitment output's `OP_RETURN` prefix, from BIP141.
 const COMMITMENT_MAGIC: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+
+#[derive(Clone, Copy)]
+pub(crate) enum SegwitStatus {
+    Active,
+    Inactive,
+    LegacyUnknown,
+}
 
 #[derive(Debug, Clone)]
 pub enum AnyHeader {
@@ -69,55 +58,30 @@ pub struct AnyBlock {
 }
 
 impl AnyBlock {
-    /// Parse a block whose header is either format.
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let hsize = header_size(bytes)?;
-        ensure!(
-            bytes.len() > hsize,
-            "block is {} bytes, shorter than its {}-byte header",
-            bytes.len(),
-            hsize
-        );
-        let header = match hsize {
-            HEADER_V1_SIZE => AnyHeader::V1(deserialize(&bytes[..HEADER_V1_SIZE])?),
-            HEADER_V2_SIZE => AnyHeader::V2(HeaderV2::parse(&bytes[..HEADER_V2_SIZE])?),
-            other => anyhow::bail!("unreachable header size {}", other),
-        };
-
-        // The transaction list is a CompactSize count followed by that many
-        // transactions, identically in both formats.
-        let mut cursor = std::io::Cursor::new(&bytes[hsize..]);
-        let count = bitcoin::VarInt::consensus_decode(&mut cursor)?.0;
-        // A block claiming more transactions than there are bytes to hold them
-        // would otherwise have us preallocate on a peer's say-so.
-        ensure!(
-            count <= (bytes.len() - hsize) as u64,
-            "block claims {} transactions but has only {} bytes left",
-            count,
-            bytes.len() - hsize
-        );
-        let mut txdata = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            txdata.push(Transaction::consensus_decode(&mut cursor)?);
-        }
-        let consumed = hsize + cursor.position() as usize;
-        ensure!(
-            consumed == bytes.len(),
-            "block has {} trailing bytes after {} transactions",
-            bytes.len() - consumed,
-            count
-        );
-
-        // A v2 header commits to its own transaction count, which is the point
-        // of the field: it closes CVE-2017-12842, where two different blocks
-        // could share a hash. Checking it here is what makes that commitment
-        // mean something to the proxy.
+    /// Uses the requested hash to distinguish v2 from legacy signed versions.
+    pub fn parse(bytes: &[u8], requested_hash: BlockHash) -> Result<Self> {
+        let legacy: BlockHeader = deserialize(
+            bytes
+                .get(..HEADER_V1_SIZE)
+                .context("truncated block header")?,
+        )?;
+        // Legacy blocks predating the version floor can set bit 31.
+        let (header, hsize) =
+            if header_size(bytes)? == HEADER_V2_SIZE && legacy.block_hash() != requested_hash {
+                let extension = bytes
+                    .get(..HEADER_V2_SIZE)
+                    .context("truncated v2 block header")?;
+                (AnyHeader::V2(HeaderV2::parse(extension)?), HEADER_V2_SIZE)
+            } else {
+                (AnyHeader::V1(legacy), HEADER_V1_SIZE)
+            };
+        let txdata: Vec<Transaction> = deserialize(&bytes[hsize..])?;
         if let AnyHeader::V2(h) = &header {
             ensure!(
-                h.txcount as u64 == count,
+                usize::from(h.txcount) == txdata.len(),
                 "header commits to {} transactions, block carries {}",
                 h.txcount,
-                count
+                txdata.len()
             );
         }
 
@@ -202,77 +166,44 @@ impl AnyBlock {
         self.txdata.iter().all(|tx| seen.insert(tx.txid()))
     }
 
-    /// `Block::check_witness_commitment` returns true for any block with no
-    /// witnesses at all, which is exactly what a stripping peer returns.
-    pub fn check_witnesses(&self) -> bool {
-        let commits = self.txdata.first().map_or(false, |coinbase| {
-            coinbase.output.iter().any(|o| {
-                o.script_pubkey.len() >= 38 && o.script_pubkey.as_bytes()[..6] == COMMITMENT_MAGIC
-            })
-        });
-        if !commits {
-            // BIP141 requires a commitment from any block carrying witness data.
-            return !self
-                .txdata
+    /// Checks witness commitments under the rules active for this block.
+    pub(crate) fn check_witnesses(&self, segwit: SegwitStatus) -> bool {
+        let has_witnesses = || {
+            self.txdata
                 .iter()
-                .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()));
+                .any(|tx| tx.input.iter().any(|input| !input.witness.is_empty()))
+        };
+        if matches!(segwit, SegwitStatus::Inactive) {
+            return !has_witnesses();
         }
-        self.check_witness_commitment()
-    }
-
-    /// The coinbase reserved value became a consensus rule only at SegWit
-    /// activation, so a signalling-era block commits with no coinbase witness
-    /// behind it -- mainnet 434499 onwards. Those salt with 32 zero bytes.
-    /// A block carrying witness data, or any v2 block, must supply the value.
-    fn check_witness_commitment(&self) -> bool {
-        let coinbase = match self.txdata.first() {
-            Some(cb) if cb.is_coin_base() => cb,
-            _ => return false,
+        let Some((coinbase, rest)) = self.txdata.split_first() else {
+            return false;
         };
-        let pos = match coinbase.output.iter().rposition(|o| {
-            o.script_pubkey.len() >= 38 && o.script_pubkey.as_bytes()[..6] == COMMITMENT_MAGIC
-        }) {
-            Some(p) => p,
-            None => return false,
+        if !coinbase.is_coin_base() {
+            return false;
+        }
+        let commitment = coinbase.output.iter().rev().find_map(|output| {
+            let digest = output.script_pubkey.as_bytes().strip_prefix(&COMMITMENT_MAGIC)?;
+            WitnessCommitment::from_slice(digest.get(..32)?).ok()
+        });
+        let Some(commitment) = commitment else {
+            return !has_witnesses();
         };
-        let commitment = match bitcoin_merkle_root(self.txdata.iter().enumerate().map(|(i, t)| {
-            if i == 0 {
-                bitcoin::Wtxid::all_zeros().as_hash()
-            } else {
-                t.wtxid().as_hash()
+        let mut reserved = coinbase.input[0].witness.iter();
+        let reserved: &[u8] = match (reserved.next(), reserved.next()) {
+            (Some(value), None) if value.len() == 32 => value,
+            // Legacy signalling-era commitments can reproduce without a reserved value.
+            (None, _) if matches!(segwit, SegwitStatus::LegacyUnknown) && !has_witnesses() => {
+                &[0; 32]
             }
-        })) {
-            Some(root) => root,
-            None => return false,
-        };
-        const ZERO_RESERVED: [u8; 32] = [0u8; 32];
-        let witness_vec: Vec<_> = coinbase.input[0].witness.iter().collect();
-        let carries_witnesses = self
-            .txdata
-            .iter()
-            .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()));
-        let reserved: &[u8] = match witness_vec.len() {
-            0 if !self.is_v2() && !carries_witnesses => &ZERO_RESERVED,
-            1 if witness_vec[0].len() == 32 => witness_vec[0],
             _ => return false,
         };
-        let expected = {
-            use bitcoin::consensus::Encodable;
-            use bitcoin::hashes::HashEngine;
-            let mut engine = bitcoin::hash_types::WitnessCommitment::engine();
-            bitcoin::WitnessMerkleNode::from(commitment)
-                .consensus_encode(&mut engine)
-                .expect("engines do not error");
-            engine.input(reserved);
-            bitcoin::hash_types::WitnessCommitment::from_engine(engine)
-        };
-        let found = match bitcoin::hash_types::WitnessCommitment::from_slice(
-            &coinbase.output[pos].script_pubkey.as_bytes()[6..38],
-        ) {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        found == expected
+        let hashes = std::iter::once(Wtxid::all_zeros().as_hash())
+            .chain(rest.iter().map(|tx| tx.wtxid().as_hash()));
+        let root = WitnessMerkleNode::from(
+            bitcoin_merkle_root(hashes).expect("coinbase yields a root"),
+        );
+        commitment == Block::compute_witness_commitment(&root, reserved)
     }
 }
 
@@ -288,7 +219,7 @@ impl From<Block> for AnyBlock {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::Value;
 
@@ -296,38 +227,34 @@ mod tests {
         serde_json::from_str(include_str!("tests/blake2b_regtest.json")).expect("valid json")
     }
 
-    fn block_at(height: &str) -> (Vec<u8>, String, usize) {
+    pub(crate) fn block_at(height: &str) -> (Vec<u8>, BlockHash, usize) {
         let doc = regtest_doc();
         let e = &doc["blocks"][height];
         (
             hex::decode(e["raw"].as_str().expect("raw")).expect("hex"),
-            e["hash"].as_str().expect("hash").to_owned(),
+            serde_json::from_value(e["hash"].clone()).expect("hash"),
             e["ntx"].as_u64().expect("ntx") as usize,
         )
     }
 
-    /// The whole point: a real v2 block off a BLAKE2b chain, parsed, with the
-    /// hash the chain gave it.
     #[test]
     fn a_v2_block_parses_and_hashes_to_what_the_chain_says() {
         for height in ["19", "20", "131"] {
             let (raw, hash, ntx) = block_at(height);
-            let b = AnyBlock::parse(&raw).expect("parses");
-            assert_eq!(b.block_hash().to_string(), hash, "height {}", height);
+            let b = AnyBlock::parse(&raw, hash).expect("parses");
+            assert_eq!(b.block_hash(), hash, "height {}", height);
             assert_eq!(b.txdata.len(), ntx, "height {} tx count", height);
             assert_eq!(b.raw(), &raw[..], "height {} raw bytes preserved", height);
         }
     }
 
-    /// The failure this module exists to fix, kept as a test so it cannot
-    /// silently start passing and make the module look unnecessary.
     #[test]
     fn rust_bitcoin_cannot_do_the_same() {
         let (raw, hash, ntx) = block_at("131");
         match bitcoin::consensus::deserialize::<Block>(&raw) {
             Err(_) => {}
             Ok(b) => {
-                assert_ne!(b.block_hash().to_string(), hash, "it got the hash right");
+                assert_ne!(b.block_hash(), hash, "it got the hash right");
                 assert_ne!(b.txdata.len(), ntx, "it got the transaction count right");
             }
         }
@@ -335,66 +262,62 @@ mod tests {
 
     #[test]
     fn a_v2_block_commits_to_its_own_transaction_count() {
-        let (raw, _, _) = block_at("131");
-        let mut b = AnyBlock::parse(&raw).expect("parses");
-        // The committed count lives at offset 108 of the header.
-        let mut tampered = raw.clone();
-        let wrong = (b.txdata.len() as u16).wrapping_add(1);
-        tampered[108..110].copy_from_slice(&wrong.to_le_bytes());
-        assert!(
-            AnyBlock::parse(&tampered).is_err(),
-            "a header claiming the wrong transaction count should be refused"
-        );
-        b.txdata.clear();
+        let (mut raw, hash, count) = block_at("131");
+        raw[108..110].copy_from_slice(&((count + 1) as u16).to_le_bytes());
+        assert!(AnyBlock::parse(&raw, hash).is_err());
     }
 
     #[test]
     fn merkle_and_witness_checks_hold_on_a_real_v2_block() {
         for height in ["19", "20", "131"] {
-            let (raw, _, _) = block_at(height);
-            let b = AnyBlock::parse(&raw).expect("parses");
+            let (raw, hash, _) = block_at(height);
+            let b = AnyBlock::parse(&raw, hash).expect("parses");
             assert!(b.check_merkle_root(), "height {} merkle", height);
-            assert!(b.check_witnesses(), "height {} witnesses", height);
+            assert!(
+                b.check_witnesses(SegwitStatus::Active),
+                "height {} witnesses",
+                height
+            );
         }
     }
 
     #[test]
-    fn a_v2_commitment_requires_the_coinbase_reserved_value() {
-        let (raw, _, _) = block_at("20");
-        let mut b = AnyBlock::parse(&raw).expect("parses");
-        assert!(b.check_witnesses());
-        b.txdata[0].input[0].witness = bitcoin::Witness::default();
-        assert!(!b.check_witnesses());
+    fn a_v2_commitment_requires_the_reserved_value_only_after_activation() {
+        let (raw, hash, _) = block_at("20");
+        let mut b = AnyBlock::parse(&raw, hash).expect("parses");
+        assert!(b.check_witnesses(SegwitStatus::Active));
+        assert!(!b.check_witnesses(SegwitStatus::Inactive));
+        b.txdata[0].input[0].witness.clear();
+        assert!(b.check_witnesses(SegwitStatus::Inactive));
+        assert!(!b.check_witnesses(SegwitStatus::Active));
     }
 
     #[test]
     fn a_tampered_merkle_root_is_caught() {
-        let (raw, _, _) = block_at("131");
-        let mut tampered = raw.clone();
-        tampered[36] ^= 0x01; // merkle root sits at offset 36 in both formats
-        let b = AnyBlock::parse(&tampered).expect("still parses");
+        let (mut raw, hash, _) = block_at("131");
+        raw[36] ^= 1;
+        let b = AnyBlock::parse(&raw, hash).expect("still parses");
         assert!(!b.check_merkle_root(), "a flipped merkle root should fail");
     }
 
     #[test]
     fn trailing_bytes_are_refused() {
-        let (raw, _, _) = block_at("19");
-        let mut extra = raw.clone();
-        extra.push(0);
-        assert!(AnyBlock::parse(&extra).is_err(), "trailing byte");
+        let (mut raw, hash, _) = block_at("19");
+        raw.push(0);
+        assert!(AnyBlock::parse(&raw, hash).is_err(), "trailing byte");
     }
 
     #[test]
-    fn a_v1_block_still_works() {
-        // A v1 block built with rust-bitcoin, round-tripped through this parser,
-        // so the common path is not regressed by the v2 support.
-        let block: Block = deserialize(&hex::decode(V1_BLOCK).expect("hex")).expect("v1 block");
-        let raw = bitcoin::consensus::serialize(&block);
-        let parsed = AnyBlock::parse(&raw).expect("parses");
-        assert!(!parsed.is_v2());
-        assert_eq!(parsed.block_hash(), block.block_hash());
-        assert_eq!(parsed.txdata.len(), block.txdata.len());
-        assert_eq!(parsed.check_merkle_root(), block.check_merkle_root());
+    fn v1_decodes_even_with_a_negative_version() {
+        let mut block: Block = deserialize(&hex::decode(V1_BLOCK).expect("hex")).expect("v1 block");
+        for version in [block.header.version, i32::MIN] {
+            block.header.version = version;
+            let raw = bitcoin::consensus::serialize(&block);
+            let parsed = AnyBlock::parse(&raw, block.block_hash()).expect("v1 parses");
+            assert!(!parsed.is_v2());
+            assert_eq!(parsed.txdata, block.txdata);
+            assert!(parsed.check_merkle_root());
+        }
     }
 
     /// Mainnet block 100000, the canonical small v1 block with four
