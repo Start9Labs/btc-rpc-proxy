@@ -336,8 +336,9 @@ impl User {
         {
             match &req.params {
                 GenericRpcParams::Array(params)
-                    if self.fetch_blocks && &*req.method == GetBlock.as_str() =>
-                // only non-verbose for now
+                    if self.fetch_blocks
+                        && &*req.method == GetBlock.as_str()
+                        && !params.is_empty() =>
                 {
                     match params.get(1).unwrap_or(&1_u64.into()) {
                         Value::Number(ref n) if n.as_u64() == Some(0) => {
@@ -386,20 +387,14 @@ impl User {
                                 Ok((header, Some(block))) => Ok(Some(RpcResponse {
                                     id: req.id.clone(),
                                     result: {
-                                        let size = block.size();
-                                        let strippedsize = block.strippedsize();
                                         Some(serde_json::to_value(GetBlockResult {
                                             header: header.into_right().ok_or_else(|| {
                                                 anyhow::anyhow!(
                                                     "unexpected response for getblockheader"
                                                 )
                                             })?,
-                                            size,
-                                            strippedsize: if strippedsize != size {
-                                                Some(strippedsize)
-                                            } else {
-                                                None
-                                            },
+                                            size: block.size(),
+                                            strippedsize: block.strippedsize(),
                                             weight: block.weight(),
                                             tx: block
                                                 .txdata
