@@ -1,7 +1,7 @@
 use bitcoin::hash_types::{BlockHash, Txid};
 use linear_map::set::LinearSet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::client::RpcMethod;
 use crate::util::{Either, HexBytes};
@@ -77,37 +77,22 @@ impl<'de> Deserialize<'de> for GetBlockHeader {
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct GetBlockHeaderResult {
-    pub hash: bitcoin::BlockHash,
-    /// Signed, because Core returns **-1** for a header that is not on the main
-    /// chain. As `u32` this failed to deserialize and surfaced as "can't be
-    /// parsed as json", which is a confusing way to learn a block was reorged
-    /// out. Both callers of this struct go through `getblockheader` with
-    /// verbose set, so both could hit it.
+    /// Negative when the header is not on the active chain.
     pub confirmations: i32,
-    pub height: usize,
-    pub version: i32,
-    pub version_hex: Option<HexBytes>,
-    pub merkleroot: bitcoin::TxMerkleNode,
     pub time: usize,
-    pub mediantime: Option<usize>,
-    pub nonce: u32,
-    pub bits: String,
-    pub difficulty: f64,
-    pub chainwork: HexBytes,
-    pub n_tx: usize,
-    pub previousblockhash: Option<bitcoin::BlockHash>,
-    pub nextblockhash: Option<bitcoin::BlockHash>,
+    /// The node's other header fields, which the proxy does not read, forwarded
+    /// as JSON values.
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct GetBlockResult {
     #[serde(flatten)]
     pub header: GetBlockHeaderResult,
     pub size: usize,
-    pub strippedsize: Option<usize>,
+    pub strippedsize: usize,
     pub weight: usize,
     pub tx: Vec<bitcoin::Txid>,
 }
@@ -448,6 +433,53 @@ mod tests {
         )
         .expect("a stale header must parse");
         assert_eq!(header.confirmations, -1);
+    }
+
+    #[test]
+    /// The node's header fields reach the client unchanged: the ones the proxy reads, the ones it
+    /// does not, a field this version of the proxy has never heard of, and a float that only
+    /// survives the round trip exactly with serde_json's `float_roundtrip`.
+    fn verbose_block_keeps_the_nodes_header_fields() {
+        let header_json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "hash": "0000000000000000000103f818d998628cadf4e7d26e4e7e6f44a884a59699af",
+                "confirmations": 7,
+                "height": 960000,
+                "version": 536870912,
+                "versionHex": "20000000",
+                "merkleroot": "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
+                "time": 1787000000,
+                "mediantime": 1786999000,
+                "nonce": 2083236893,
+                "bits": "1d00ffff",
+                "difficulty": 4.656542373906925e-10,
+                "chainwork": "00000000000000000000000000000000000000000000000000000000000000ff",
+                "nTx": 1,
+                "previousblockhash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+                "a_field_from_a_newer_node": [1, 2, 3]
+            }"#,
+        )
+        .unwrap();
+        let header: super::GetBlockHeaderResult =
+            serde_json::from_value(header_json.clone()).unwrap();
+        assert_eq!(header.confirmations, 7);
+        assert_eq!(header.time, 1787000000);
+        let result = serde_json::to_value(super::GetBlockResult {
+            header,
+            size: 300,
+            strippedsize: 300,
+            weight: 1200,
+            tx: vec![],
+        })
+        .unwrap();
+        for (key, value) in header_json.as_object().unwrap() {
+            assert_eq!(result.get(key), Some(value), "{}", key);
+        }
+        assert_eq!(
+            serde_json::to_string(&result["difficulty"]).unwrap(),
+            "4.656542373906925e-10"
+        );
+        assert_eq!(result["strippedsize"], 300);
     }
 
     /// The single-string `warnings` of Core 27 and earlier, and the `softforks`

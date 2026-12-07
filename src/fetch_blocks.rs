@@ -1,17 +1,18 @@
+use std::convert::TryInto;
 use std::io::{Read, Write};
 use std::iter::FromIterator;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Error;
+use anyhow::{ensure, Error};
 use async_channel as mpmc;
 use bitcoin::{
-    consensus::{Decodable, Encodable},
+    consensus::{deserialize, encode::CheckedData, Decodable, Encodable},
     hash_types::BlockHash,
     network::{
         constants::ServiceFlags,
-        message::{NetworkMessage, RawNetworkMessage},
+        message::{CommandString, NetworkMessage, RawNetworkMessage},
         message_blockdata::Inventory,
         message_network::VersionMessage,
     },
@@ -51,6 +52,80 @@ fn version_message(magic: u32) -> RawNetworkMessage {
             0,
         )),
     }
+}
+
+/// The largest payload a peer may send in one message: Bitcoin Core's `MAX_PROTOCOL_MESSAGE_LENGTH`,
+/// excluding the frame header. Checked against the announced length before any of the payload is
+/// read or allocated.
+const MAX_FRAME_PAYLOAD: u32 = 4_000_000;
+
+/// One message from a peer: a block's payload, kept as the bytes the peer sent, or anything
+/// else, decoded.
+enum Frame {
+    Block(Vec<u8>),
+    Other(NetworkMessage),
+}
+
+/// Read one message, checking its magic and announced length before reading or allocating the
+/// payload, then its checksum.
+///
+/// A `block` payload is returned undecoded, so the bytes that are checked are the bytes that are
+/// cached and served.
+fn read_frame(conn: &mut impl Read, expected_magic: u32) -> Result<Frame, Error> {
+    let mut head = [0u8; 24];
+    conn.read_exact(&mut head)?;
+    let magic = u32::from_le_bytes(head[..4].try_into().unwrap());
+    ensure!(
+        magic == expected_magic,
+        "wrong network magic: {:08x}",
+        magic
+    );
+    let len = u32::from_le_bytes(head[16..20].try_into().unwrap());
+    ensure!(
+        len <= MAX_FRAME_PAYLOAD,
+        "peer announced a {}-byte message, over the {}-byte limit",
+        len,
+        MAX_FRAME_PAYLOAD
+    );
+    let payload = conn.take(u64::from(len));
+    let command = CommandString::consensus_decode(&mut &head[4..16])?;
+    if command.as_ref() == "block" {
+        let CheckedData(bytes) =
+            CheckedData::consensus_decode_from_finite_reader(&mut (&head[16..]).chain(payload))?;
+        Ok(Frame::Block(bytes))
+    } else {
+        let message = RawNetworkMessage::consensus_decode(&mut (&head[..]).chain(payload))?;
+        Ok(Frame::Other(message.payload))
+    }
+}
+
+/// The hash, merkle, duplicate-txid and witness checks a peer's block must pass. `deserialize`
+/// also refuses a payload with bytes left over after the block.
+fn validate_peer_block(bytes: &[u8], hash: BlockHash) -> Result<(), Error> {
+    let block: Block = deserialize(bytes)?;
+    let returned_hash = block.block_hash();
+    ensure!(
+        returned_hash == hash,
+        "Expected block hash {:?}, got {:?}",
+        hash,
+        returned_hash
+    );
+    ensure!(
+        block.check_merkle_root(),
+        "Merkle check failed for {:?}",
+        hash
+    );
+    ensure!(
+        has_unique_txids(&block),
+        "Duplicate transactions in {:?}",
+        hash
+    );
+    ensure!(
+        check_witnesses(&block),
+        "Witness check failed for {:?}",
+        hash
+    );
+    Ok(())
 }
 
 /// A merkle root does not tell a block from one with its trailing transactions repeated (CVE-2012-2459).
@@ -273,10 +348,10 @@ impl BitcoinPeerConnection {
                 }
                 version_message(network.magic).consensus_encode(&mut stream)?;
                 stream.flush()?;
-                let _ =
-                    bitcoin::network::message::RawNetworkMessage::consensus_decode(&mut stream)?; // version
-                let _ =
-                    bitcoin::network::message::RawNetworkMessage::consensus_decode(&mut stream)?; // verack
+                // Feature negotiation can precede verack.
+                for _ in 0..2 {
+                    read_frame(&mut stream, network.magic)?;
+                }
                 ver_ack(network.magic).consensus_encode(&mut stream)?;
                 stream.flush()?;
 
@@ -376,11 +451,11 @@ async fn fetch_block_from_self(state: &State, hash: BlockHash) -> Result<Option<
     }
 }
 
-async fn fetch_block_from_peer<'a>(
+async fn fetch_block_from_peer(
     state: Arc<State>,
     hash: BlockHash,
     mut conn: RecyclableConnection,
-) -> Result<(Block, RecyclableConnection), Error> {
+) -> Result<(Vec<u8>, RecyclableConnection), Error> {
     let magic = state.network_params().await?.magic;
     tokio::time::timeout(state.peer_timeout, async move {
         conn = tokio::task::spawn_blocking(move || {
@@ -396,33 +471,18 @@ async fn fetch_block_from_peer<'a>(
         .await??;
 
         loop {
-            let (msg, conn_) = tokio::task::spawn_blocking(move || {
-                RawNetworkMessage::consensus_decode(&mut *conn)
-                    .map_err(Error::from)
-                    .map(|msg| (msg, conn))
+            let (frame, next_conn) = tokio::task::spawn_blocking(move || {
+                let frame = read_frame(&mut *conn, magic)?;
+                if let Frame::Block(bytes) = &frame {
+                    validate_peer_block(bytes, hash)?;
+                }
+                Ok::<_, Error>((frame, conn))
             })
             .await??;
-            conn = conn_;
-            match msg.payload {
-                NetworkMessage::Block(b) => {
-                    let returned_hash = b.block_hash();
-                    return if returned_hash != hash {
-                        Err(anyhow::anyhow!(
-                            "Expected block hash {:?}, got {:?}",
-                            hash,
-                            returned_hash
-                        ))
-                    } else if !b.check_merkle_root() {
-                        Err(anyhow::anyhow!("Merkle check failed for {:?}", hash))
-                    } else if !has_unique_txids(&b) {
-                        Err(anyhow::anyhow!("Duplicate transactions in {:?}", hash))
-                    } else if !check_witnesses(&b) {
-                        Err(anyhow::anyhow!("Witness check failed for {:?}", hash))
-                    } else {
-                        Ok((b, conn))
-                    };
-                }
-                NetworkMessage::Ping(p) => {
+            conn = next_conn;
+            match frame {
+                Frame::Block(bytes) => return Ok((bytes, conn)),
+                Frame::Other(NetworkMessage::Ping(p)) => {
                     conn = tokio::task::spawn_blocking(move || {
                         RawNetworkMessage {
                             magic,
@@ -434,7 +494,7 @@ async fn fetch_block_from_peer<'a>(
                     })
                     .await??;
                 }
-                m => warn!(state.logger, "Invalid Message Received: {:?}", m),
+                Frame::Other(m) => warn!(state.logger, "Invalid Message Received: {:?}", m),
             }
         }
     })
@@ -445,7 +505,7 @@ async fn fetch_block_from_peers(
     state: Arc<State>,
     peers: Vec<PeerHandle>,
     hash: BlockHash,
-) -> Option<Block> {
+) -> Option<Vec<u8>> {
     use futures::stream::StreamExt;
 
     let (send, mut recv) = futures::channel::mpsc::channel(1);
@@ -488,9 +548,8 @@ async fn fetch_block_from_peers(
     b
 }
 
-/// The consensus-serialized block, from the local node if it still has it and
-/// from peers otherwise. Callers wanting `getblock` verbosity 0 use this
-/// directly and never pay to parse the block.
+/// The node's serialized block, or the exact validated payload from a peer. Callers wanting
+/// `getblock` verbosity 0 use this directly and never pay to parse the block.
 pub async fn fetch_block_raw(
     state: Arc<State>,
     hash: BlockHash,
@@ -512,41 +571,35 @@ pub async fn fetch_block_raw(
     // Resolved here rather than by the caller so that a failure to enumerate
     // peers can only ever affect blocks Core no longer has.
     let peers = state.clone().get_peers().await?;
-    let block = match fetch_block_from_peers(state.clone(), peers, hash).await {
-        Some(block) => block,
+    let bytes = match fetch_block_from_peers(state.clone(), peers, hash).await {
+        Some(bytes) => Bytes::from(bytes),
         None => {
             error!(state.logger, "Could not fetch block from peers."; "block_hash" => %hash);
             return Ok(None);
         }
     };
-    let mut serialized = Vec::new();
-    block
-        .consensus_encode(&mut serialized)
-        .map_err(Error::from)?;
-    let serialized = Bytes::from(serialized);
-    state.block_cache.insert(hash, serialized.clone());
-    Ok(Some(serialized))
+    state.block_cache.insert(hash, bytes.clone());
+    Ok(Some(bytes))
 }
 
 pub async fn fetch_block(state: Arc<State>, hash: BlockHash) -> Result<Option<Block>, RpcError> {
     Ok(match fetch_block_raw(state, hash).await? {
-        Some(block) => Some(
-            Block::consensus_decode(&mut std::io::Cursor::new(block.as_ref()))
-                .map_err(Error::from)?,
-        ),
+        Some(bytes) => Some(deserialize(&bytes).map_err(Error::from)?),
         None => None,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{check_witnesses, has_unique_txids};
+    use super::{check_witnesses, has_unique_txids, read_frame, validate_peer_block, Frame};
     use bitcoin::blockdata::{
         block::{Block, BlockHeader},
         script::Script,
         transaction::{OutPoint, Transaction, TxIn, TxOut},
     };
+    use bitcoin::consensus::{encode::CheckedData, serialize, Encodable};
     use bitcoin::hashes::Hash;
+    use bitcoin::network::message::{CommandString, NetworkMessage, RawNetworkMessage};
 
     fn block(commitment: bool, witness: bool) -> Block {
         let mut commitment_spk = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
@@ -754,5 +807,79 @@ mod tests {
         assert_eq!(mutated.block_hash(), honest.block_hash());
         assert!(mutated.check_merkle_root() && check_witnesses(&mutated));
         assert!(!has_unique_txids(&mutated));
+    }
+
+    const MAGIC: u32 = 0xd9b4bef9;
+
+    /// A `block` message as a peer would send it: header, checksum, payload.
+    fn block_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = serialize(&MAGIC);
+        CommandString::try_from_static("block")
+            .unwrap()
+            .consensus_encode(&mut frame)
+            .unwrap();
+        CheckedData(payload.to_vec())
+            .consensus_encode(&mut frame)
+            .unwrap();
+        frame
+    }
+
+    #[test]
+    fn a_block_frame_returns_the_peers_exact_bytes() {
+        let payload = serialize(&block(true, true));
+        match read_frame(&mut &block_frame(&payload)[..], MAGIC).unwrap() {
+            Frame::Block(bytes) => assert_eq!(bytes, payload),
+            Frame::Other(m) => panic!("expected a block, got {:?}", m),
+        }
+    }
+
+    #[test]
+    fn a_block_frame_with_a_bad_checksum_is_refused() {
+        let payload = serialize(&block(true, true));
+        let mut frame = block_frame(&payload);
+        frame[20] ^= 0xff;
+        assert!(read_frame(&mut &frame[..], MAGIC).is_err());
+    }
+
+    #[test]
+    fn an_oversized_announcement_is_refused_before_reading() {
+        let mut frame = block_frame(&[0u8; 8]);
+        frame[16..20].copy_from_slice(&4_000_001u32.to_le_bytes());
+        // Only the 24-byte header is there: the length is refused without reading on.
+        let err = read_frame(&mut &frame[..24], MAGIC).err().unwrap();
+        assert!(err.to_string().contains("over the"), "{}", err);
+    }
+
+    #[test]
+    fn a_frame_for_another_network_is_refused() {
+        let payload = serialize(&block(true, true));
+        assert!(read_frame(&mut &block_frame(&payload)[..], 0x0709110b).is_err());
+    }
+
+    #[test]
+    fn a_control_message_leaves_the_next_frame_unread() {
+        let mut frames = serialize(&RawNetworkMessage {
+            magic: MAGIC,
+            payload: NetworkMessage::Ping(42),
+        });
+        let next_frame = block_frame(&serialize(&block(true, true)));
+        frames.extend_from_slice(&next_frame);
+        let mut input = &frames[..];
+        assert!(matches!(
+            read_frame(&mut input, MAGIC).unwrap(),
+            Frame::Other(NetworkMessage::Ping(42))
+        ));
+        assert_eq!(input, next_frame.as_slice());
+    }
+
+    #[test]
+    fn a_block_must_use_its_whole_payload() {
+        let mut block = block(false, false);
+        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        let hash = block.block_hash();
+        let mut payload = serialize(&block);
+        assert!(validate_peer_block(&payload, hash).is_ok());
+        payload.push(0);
+        assert!(validate_peer_block(&payload, hash).is_err());
     }
 }
