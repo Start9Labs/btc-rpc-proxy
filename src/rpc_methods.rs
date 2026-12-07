@@ -81,8 +81,8 @@ pub struct GetBlockHeaderResult {
     /// Negative when the header is not on the active chain.
     pub confirmations: i32,
     pub time: usize,
-    /// The node's other header fields, which the proxy does not read,
-    /// forwarded as the node wrote them.
+    /// The node's other header fields, which the proxy does not read, forwarded
+    /// as JSON values.
     #[serde(flatten)]
     pub fields: Map<String, Value>,
 }
@@ -436,9 +436,9 @@ mod tests {
     }
 
     #[test]
-    /// The node's header fields reach the client as the node wrote them: the ones the proxy reads,
-    /// the ones it does not, a field this version of the proxy has never heard of, and a float that
-    /// only survives the round trip exactly with serde_json's `float_roundtrip`.
+    /// The node's header fields reach the client unchanged: the ones the proxy reads, the ones it
+    /// does not, a field this version of the proxy has never heard of, and a float that only
+    /// survives the round trip exactly with serde_json's `float_roundtrip`.
     fn verbose_block_keeps_the_nodes_header_fields() {
         let header_json: serde_json::Value = serde_json::from_str(
             r#"{
