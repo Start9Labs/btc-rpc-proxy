@@ -81,8 +81,8 @@ pub struct GetBlockHeaderResult {
     /// Negative when the header is not on the active chain.
     pub confirmations: i32,
     pub time: usize,
-    /// The node's other header fields, forwarded unchanged. Their names
-    /// differ between a v1 and a v2 header.
+    /// The node's other header fields, which the proxy does not read,
+    /// forwarded as the node wrote them.
     #[serde(flatten)]
     pub fields: Map<String, Value>,
 }

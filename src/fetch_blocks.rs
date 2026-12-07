@@ -54,7 +54,6 @@ fn version_message(magic: u32) -> RawNetworkMessage {
     }
 }
 
-/// A merkle root does not tell a block from one with its trailing transactions repeated (CVE-2012-2459).
 /// The largest payload a peer may send in one message. Bitcoin Core refuses anything larger
 /// (`MAX_PROTOCOL_MESSAGE_LENGTH`), so a peer announcing more is not following the protocol.
 /// Checked against the announced length before any of the payload is read or allocated.
@@ -113,6 +112,7 @@ fn decode_block(bytes: &[u8]) -> Result<Block, Error> {
     Ok(block)
 }
 
+/// A merkle root does not tell a block from one with its trailing transactions repeated (CVE-2012-2459).
 fn has_unique_txids(block: &Block) -> bool {
     let mut seen = std::collections::HashSet::with_capacity(block.txdata.len());
     block.txdata.iter().all(|tx| seen.insert(tx.txid()))
